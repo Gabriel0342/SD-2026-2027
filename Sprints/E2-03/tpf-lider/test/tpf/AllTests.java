@@ -15,6 +15,10 @@ public final class AllTests {
         if (System.getProperty("tpf.selagem") == null) {
             System.setProperty("tpf.selagem", "500");
         }
+        // A short SUSPEITA_MS lets E203CoreTest observe a SUSPEITA replica without waiting 6 s.
+        if (System.getProperty("tpf.suspeita") == null) {
+            System.setProperty("tpf.suspeita", "200");
+        }
         // A burst of 500 records would print 500 REGISTO events; keep the test output readable.
         if (System.getProperty("tpf.ecoEventos") == null) {
             System.setProperty("tpf.ecoEventos", "false");

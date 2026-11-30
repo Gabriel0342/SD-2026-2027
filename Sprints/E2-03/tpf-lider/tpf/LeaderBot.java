@@ -55,7 +55,9 @@ import net.dv8tion.jda.api.requests.GatewayIntent;
  *
  *   - JDA event thread: slash commands and messages from #arquivo;
  *   - burst thread: the synthetic records of /rajada;
- *   - sealer thread: the SELAGEM_MS timers and the encryption and storage of sealed chunks.
+ *   - sealer thread: the SELAGEM_MS timers, the encryption and storage of sealed chunks and
+ *     the periodic replica state check (SUSPEITA/MORTA transitions);
+ *   - replicator thread: placement, STORE and the ACK_TIMEOUT_MS waits, so they never delay sealing.
  *
  * A single lock (this object's monitor) protects nextLsn, the append to
  * registos.log and the open chunk, so LSN order, log order and chunk order are
@@ -97,6 +99,8 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
     private volatile PubSubHub hub;
     /** Single thread: seal timers + encryption/storage of sealed chunks, in sealing order. */
     private final ScheduledThreadPoolExecutor sealer;
+    /** Single thread: replicates the sealed chunks, in sealing order, and retries a failed replication. */
+    private final ScheduledThreadPoolExecutor replicator;
     /** Single thread: runs one /rajada at a time, so bursts never interleave. */
     private final ExecutorService burstRunner;
 
@@ -177,6 +181,7 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
 
         this.sealer = new ScheduledThreadPoolExecutor(1, daemonThreads("tpf-sealer"));
         sealer.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);   // close() drops pending timers
+        this.replicator = new ScheduledThreadPoolExecutor(1, daemonThreads("tpf-replicador"));
         this.burstRunner = Executors.newSingleThreadExecutor(daemonThreads("tpf-rajada"));
 
         // Records that are in registos.log but in no sealed chunk (the leader stopped before
@@ -193,6 +198,7 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         } catch (IOException | RuntimeException e) {
             // Startup refused (e.g. corrupted registos.log): release what was already opened.
             sealer.shutdownNow();
+            replicator.shutdownNow();
             burstRunner.shutdownNow();
             events.close();
             throw e;
@@ -235,11 +241,18 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
     }
 
     private void startHub() throws IOException {
-        PubSubHub server = new PubSubHub(Wire.DEFAULT_PORT, dataDir, this::onReplicaMessage,
-                detail -> events.log(EventLog.ERRO, detail));
+        // The hub reports "<EVENTO> <detalhe>" (LIGADO, DESLIGADO, REGISTO_REPLICA, ERRO, ...): keep the event name.
+        PubSubHub server = new PubSubHub(Wire.DEFAULT_PORT, dataDir, this::onReplicaMessage, text -> {
+            int space = text.indexOf(' ');
+            events.log(space < 0 ? text : text.substring(0, space), space < 0 ? "" : text.substring(space + 1));
+        });
         for (String id : server.registeredIds().keySet()) replicaRegistry.registerKnown(id);
         server.start();
         hub = server;
+        // Every VIVA -> SUSPEITA -> MORTA transition is logged when it happens, not only at the next /estado.
+        long period = Math.max(1, Wire.PERIODO_HB_MS / 4);
+        sealer.scheduleAtFixedRate(() -> replicaRegistry.atualizarEstados(System.currentTimeMillis()),
+                period, period, TimeUnit.MILLISECONDS);
     }
 
     private void onReplicaMessage(PubSubHub.Inbound inbound) {
@@ -299,8 +312,8 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
 
     private void replicateChunk(Chunk chunk, ChunkCrypto.Sealed sealed) throws IOException {
         Catalog.Entry entry = catalog.adicionar(sealed.id, chunk.firstLsn(), chunk.lastLsn(), sealed.ciphertext.length);
-        PendingChunk pending = new PendingChunk(sealed);
-        pendingChunks.put(sealed.id, pending);
+        // A retried replication keeps the copies already sent and confirmed.
+        PendingChunk pending = pendingChunks.computeIfAbsent(sealed.id, ignored -> new PendingChunk(sealed));
         PubSubHub server = hub;
         if (server == null) return; // The local write-path tests do not start a WebSocket hub.
         Set<String> attempted = pending.attempted;
@@ -311,27 +324,31 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
             if (chosen.size() < needed) events.log("SUBREPLICADO", sealed.id + " " + (pending.confirmed.size() + chosen.size()) + "/" + Wire.R);
             if (chosen.isEmpty()) break;
             events.log("RONDA", sealed.id + " " + round);
-            for (String id : chosen) {
-                attempted.add(id);
-                String message = "STORE;" + sealed.id + ";"
-                        + Base64.getEncoder().encodeToString(SealedStore.headerLine(sealed).getBytes(java.nio.charset.StandardCharsets.US_ASCII))
-                        + ";" + Base64.getEncoder().encodeToString(sealed.ciphertext);
-                events.log("STORE", sealed.id + " -> " + id);
+            try {
+                for (String id : chosen) {
+                    attempted.add(id);
+                    String message = "STORE;" + sealed.id + ";"
+                            + Base64.getEncoder().encodeToString(SealedStore.headerLine(sealed).getBytes(java.nio.charset.StandardCharsets.US_ASCII))
+                            + ";" + Base64.getEncoder().encodeToString(sealed.ciphertext);
+                    events.log("STORE", sealed.id + " -> " + id);
+                    synchronized (pending) {
+                        pending.delivered.add(id);
+                        if (server.publish(Wire.topicReplica(id), message) == 0) pending.delivered.remove(id);
+                    }
+                }
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.ACK_TIMEOUT_MS);
                 synchronized (pending) {
-                    pending.delivered.add(id);
-                    if (server.publish(Wire.topicReplica(id), message) == 0) pending.delivered.remove(id);
+                    while (pending.confirmed.size() < Wire.R) {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) break;
+                        try { TimeUnit.NANOSECONDS.timedWait(pending, remaining); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                    }
                 }
+            } finally { // also when publishing fails, so no reservation is left behind
+                for (String id : chosen) if (!pending.confirmed.contains(id)) replicaRegistry.libertar(sealed.id, id);
             }
-            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.ACK_TIMEOUT_MS);
-            synchronized (pending) {
-                while (pending.confirmed.size() < Wire.R) {
-                    long remaining = deadline - System.nanoTime();
-                    if (remaining <= 0) break;
-                    try { TimeUnit.NANOSECONDS.timedWait(pending, remaining); }
-                    catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
-                }
-            }
-            for (String id : chosen) if (!pending.confirmed.contains(id)) replicaRegistry.libertar(sealed.id, id);
+            if (Thread.currentThread().isInterrupted()) return; // leader shutting down: no further rounds
         }
         if (pending.confirmed.size() < Wire.R)
             events.log("SUBREPLICADO", sealed.id + " " + pending.confirmed.size() + "/" + Wire.R);
@@ -410,15 +427,15 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
      */
     private void sealAndStore(Chunk chunk) {
         String range = chunk.firstLsn() + "-" + chunk.lastLsn();
+        ChunkCrypto.Sealed sealed;
         try {
             byte[] plaintext = chunk.serializar(Wire.PAD_BYTES);
-            ChunkCrypto.Sealed sealed = crypto.seal(plaintext);
+            sealed = crypto.seal(plaintext);
             sealedStore.write(sealed);
             events.log(EventLog.SELADO, "chunk=" + sealed.id + " lsn=" + range
                     + " registos=" + chunk.registos.size()
                     + " tamanho=" + plaintext.length            // padded plaintext: a multiple of PAD_BYTES
                     + " cifrado=" + sealed.ciphertext.length);  // .bin size = tamanho + 16-byte GCM tag
-            replicateChunk(chunk, sealed);
         } catch (IOException | GeneralSecurityException | RuntimeException e) {
             events.log(EventLog.ERRO, "sealing lsn=" + range + " failed (" + e + "); retrying in " + Wire.SELAGEM_MS + " ms");
             try {
@@ -426,6 +443,29 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
             } catch (RejectedExecutionException shuttingDown) {
                 // The records stay in registos.log and are re-queued at the next start.
             }
+            return;
+        }
+        replicate(chunk, sealed, 0);   // on the replicator thread: the sealer never waits for ACKs
+    }
+
+    /**
+     * Runs replicateChunk on the replicator thread after delayMs. The chunk is already
+     * stored in selados/, so a failure retries the replication, never the sealing
+     * (sealing again would put the same LSNs in a second chunk).
+     */
+    private void replicate(Chunk chunk, ChunkCrypto.Sealed sealed, long delayMs) {
+        try {
+            replicator.schedule(() -> {
+                try {
+                    replicateChunk(chunk, sealed);
+                } catch (IOException | RuntimeException e) {
+                    events.log(EventLog.ERRO, "replicating chunk=" + sealed.id + " failed (" + e + "); retrying in "
+                            + Wire.ACK_TIMEOUT_MS + " ms");
+                    replicate(chunk, sealed, Wire.ACK_TIMEOUT_MS);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException shuttingDown) {
+            // The chunk stays in selados/; reconciling it is left to a later sprint.
         }
     }
 
@@ -486,6 +526,13 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         try {
             burstRunner.awaitTermination(10, TimeUnit.SECONDS);
             sealer.awaitTermination(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        // Only after the sealer, which hands it chunks; interrupting it ends a pending ACK wait.
+        replicator.shutdownNow();
+        try {
+            replicator.awaitTermination(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }

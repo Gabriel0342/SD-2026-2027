@@ -86,10 +86,10 @@ public final class ReplicaService {
         while (!stopping.get()) {
             CompletableFuture<Void> closed = new CompletableFuture<>();
             authenticated = false;
-            boolean connected = false;
+            long connectedAt = 0;
             try {
                 HttpClient.newHttpClient().newWebSocketBuilder().buildAsync(url, new Listener(closed)).join();
-                connected = true;
+                connectedAt = System.currentTimeMillis();
                 log("LIGADO");
                 closed.get();
             } catch (Exception e) {
@@ -98,7 +98,8 @@ public final class ReplicaService {
             socket = null;
             authenticated = false;
             if (stopping.get()) break;
-            if (connected) backoff = Wire.BACKOFF_MIN_MS;
+            // Only a connection the hub kept open (it closes a refused OLA/PROVA at once) resets the backoff.
+            if (connectedAt > 0 && System.currentTimeMillis() - connectedAt > Wire.PERIODO_HB_MS) backoff = Wire.BACKOFF_MIN_MS;
             log("DESLIGADO");
             log("RELIGAR " + backoff);
             Thread.sleep(backoff);
@@ -122,19 +123,24 @@ public final class ReplicaService {
                 fragments.append(data);
                 if (last) {
                     String message = fragments.toString(); fragments.setLength(0);
-                    handleMessage(webSocket, message);
+                    // abort() calls neither onClose nor onError, so the connection is ended here too.
+                    try { handleMessage(webSocket, message); }
+                    catch (Exception e) { webSocket.abort(); terminate(e); }
                 }
             }
             webSocket.request(1);
             return CompletableFuture.completedFuture(null);
         }
         @Override public CompletionStage<?> onClose(WebSocket ws, int statusCode, String reason) {
-            if (heartbeatTask != null) heartbeatTask.cancel(false);
-            closed.complete(null); return CompletableFuture.completedFuture(null);
+            terminate(null); return CompletableFuture.completedFuture(null);
         }
-        @Override public void onError(WebSocket ws, Throwable error) {
+        @Override public void onError(WebSocket ws, Throwable error) { terminate(error); }
+
+        /** Ends this connection: run() logs the error (if any) and reconnects. */
+        private void terminate(Throwable error) {
             if (heartbeatTask != null) heartbeatTask.cancel(false);
-            closed.completeExceptionally(error);
+            if (error == null) closed.complete(null);
+            else closed.completeExceptionally(error);
         }
     }
 
@@ -144,33 +150,28 @@ public final class ReplicaService {
         send(ws, hello);
     }
 
-    private void handleMessage(WebSocket ws, String raw) {
-        try {
-            String[] f = raw.startsWith("PUB;") ? raw.split(";", 3) : Wire.fields(raw);
-            switch (f[0]) {
-                case "DESAFIO" -> {
-                    if (f.length != 2) throw new IOException("malformed DESAFIO");
-                    String nonce = f[1];
-                    Signature signature = Signature.getInstance("Ed25519");
-                    signature.initSign(keys.getPrivate());
-                    signature.update(("tpf-registo|" + id + "|" + nonce).getBytes(StandardCharsets.UTF_8));
-                    send(ws, "PROVA;" + id + ";" + Base64.getEncoder().encodeToString(signature.sign()));
-                    authenticated = true;
-                    send(ws, "SUB;" + Wire.topicReplica(id));
-                    send(ws, "SUB;" + Wire.TOPICO_CTL);
-                    sendInventory(ws);
-                    heartbeatTask = timer.scheduleAtFixedRate(() -> sendHeartbeat(ws), Wire.PERIODO_HB_MS,
-                            Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
-                }
-                case "PUB" -> {
-                    if (f.length < 3 || !f[1].equals(Wire.topicReplica(id))) throw new IOException("message on invalid topic");
-                    handleCommand(ws, f[2]);
-                }
-                default -> throw new IOException("unsupported hub message " + f[0]);
+    private void handleMessage(WebSocket ws, String raw) throws Exception {
+        String[] f = raw.startsWith("PUB;") ? raw.split(";", 3) : Wire.fields(raw);
+        switch (f[0]) {
+            case "DESAFIO" -> {
+                if (f.length != 2) throw new IOException("malformed DESAFIO");
+                String nonce = f[1];
+                Signature signature = Signature.getInstance("Ed25519");
+                signature.initSign(keys.getPrivate());
+                signature.update(("tpf-registo|" + id + "|" + nonce).getBytes(StandardCharsets.UTF_8));
+                send(ws, "PROVA;" + id + ";" + Base64.getEncoder().encodeToString(signature.sign()));
+                authenticated = true;
+                send(ws, "SUB;" + Wire.topicReplica(id));
+                send(ws, "SUB;" + Wire.TOPICO_CTL);
+                sendInventory(ws);
+                heartbeatTask = timer.scheduleAtFixedRate(() -> sendHeartbeat(ws), Wire.PERIODO_HB_MS,
+                        Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);
             }
-        } catch (Exception e) {
-            log("ERRO " + e.getMessage());
-            ws.abort();
+            case "PUB" -> {
+                if (f.length < 3 || !f[1].equals(Wire.topicReplica(id))) throw new IOException("message on invalid topic");
+                handleCommand(ws, f[2]);
+            }
+            default -> throw new IOException("unsupported hub message " + f[0]);
         }
     }
 
@@ -272,8 +273,19 @@ public final class ReplicaService {
         } catch (IOException e) { throw new IllegalStateException("could not restrict key permissions", e); }
     }
 
-    private void send(WebSocket ws, String text) {
-        if (ws != null && !ws.isOutputClosed()) ws.sendText(text, true);
+    /**
+     * java.net.http.WebSocket fails a sendText issued while another one is pending, and the
+     * listener and the heartbeat timer send from different threads: each send waits for the previous one.
+     */
+    private CompletableFuture<?> sendQueue = CompletableFuture.completedFuture(null);
+
+    private synchronized void send(WebSocket ws, String text) {
+        if (ws == null || ws.isOutputClosed()) return;
+        sendQueue = sendQueue.thenCompose(ignored -> ws.sendText(text, true))
+                .handle((ignored, error) -> {
+                    if (error != null) log("ERRO envio: " + rootMessage(error));
+                    return null;
+                });
     }
     private void log(String event) {
         String line = System.currentTimeMillis() + ";" + event.replace('\n', ' ').replace('\r', ' ') + System.lineSeparator();

@@ -16,7 +16,40 @@ final class E203CoreTest {
         TestSupport.section("E203CoreTest");
         placementDistribution();
         reservationAtomicity();
+        suspectCandidatesAndSpace();
         catalogPersistence();
+    }
+
+    private static void suspectCandidatesAndSpace() throws Exception {
+        ReplicaRegistry registry = new ReplicaRegistry(ignored -> { });
+        registry.onHeartbeat("a", 0, 1_000_000, 0);
+        Thread.sleep(Wire.SUSPEITA_MS + 100);
+        TestSupport.check(registry.estado("a") == ReplicaRegistry.State.SUSPEITA
+                        && registry.reserveAndChoose("chunk-s", 1_000, 1, Set.of()).equals(List.of("a")),
+                "a SUSPEITA replica is still a placement candidate (only MORTA is excluded)");
+        registry.libertar("chunk-s", "a");
+
+        // The replica's heartbeat already counts the chunk when its ACK is processed.
+        registry.onHeartbeat("a", 0, 1_000_000, 0);
+        registry.reserveAndChoose("chunk-h", 70_000, 1, Set.of());
+        registry.onHeartbeat("a", 70_000, 1_000_000, 0);
+        registry.confirmarReserva("chunk-h", "a", 70_000);
+        registry.onHeartbeat("a", 70_000, 1_000_000, 0);
+        ReplicaRegistry.Snapshot afterHb = snapshot(registry, "a");
+        TestSupport.check(afterHb.used == 70_000 && afterHb.reserved == 0,
+                "the next heartbeat corrects a chunk counted by both a heartbeat and its ACK");
+
+        // An ACK that arrives after ACK_TIMEOUT_MS released its reservation.
+        registry.reserveAndChoose("chunk-late", 70_000, 1, Set.of());
+        registry.libertar("chunk-late", "a");
+        registry.reserveAndChoose("chunk-other", 70_000, 1, Set.of());
+        registry.confirmarReserva("chunk-late", "a", 70_000);
+        TestSupport.check(snapshot(registry, "a").reserved == 70_000,
+                "a late ACK does not release the reservation of another chunk");
+    }
+
+    private static ReplicaRegistry.Snapshot snapshot(ReplicaRegistry registry, String id) {
+        return registry.snapshots().stream().filter(s -> s.id.equals(id)).findFirst().orElseThrow();
     }
 
     private static void placementDistribution() {

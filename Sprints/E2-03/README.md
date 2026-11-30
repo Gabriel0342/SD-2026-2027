@@ -66,7 +66,8 @@ só pode publicar em `tpf-lider`.
 
 ## Colocação e escrita
 
-O líder escolhe até `R` réplicas vivas que tenham espaço livre efetivo
+O líder escolhe até `R` réplicas que não estejam `MORTA` (`VIVA` ou
+`SUSPEITA`) e que tenham espaço livre efetivo
 (`quota − usados − reservados`) para o chunk cifrado mais a margem. Ordena-as
 por rendezvous hashing ponderado:
 
@@ -120,14 +121,22 @@ Todos os parâmetros aceitam propriedades de sistema com prefixo `tpf.`.
 
 ## Concorrência e durabilidade
 
-Os callbacks de JDA, do hub, do temporizador de selagem e os temporizadores de
-ACK correm em threads distintas. `ReplicaRegistry.reserveAndChoose` seleciona
-as réplicas e reserva os bytes na mesma secção sincronizada; o ACK transfere a
-reserva para espaço usado, e o timeout liberta-a. `Catalog` sincroniza a
-entrada, as confirmações, o estado e a gravação atómica. O hub protege as
-chaves, tokens e subscrições; cada callback de mensagem autentica a ligação
-antes de chamar o líder. O processo da réplica sincroniza as escritas aos
-chunks e ao contador de espaço.
+Os callbacks de JDA, do hub, do temporizador de selagem (`tpf-sealer`) e a
+replicação (`tpf-replicador`, que publica os `STORE` e espera `ACK_TIMEOUT_MS`
+em cada ronda) correm em threads distintas, por isso a espera pelos ACK nunca
+atrasa a selagem. Se a replicação falhar, repete-se só a replicação, nunca a
+selagem. No `tpf-sealer` corre também, a cada `PERIODO_HB_MS / 4`, a
+verificação que regista cada transição `VIVA → SUSPEITA → MORTA`.
+`ReplicaRegistry.reserveAndChoose` seleciona as réplicas e reserva os bytes na
+mesma secção sincronizada; o ACK transfere a reserva para espaço usado, o
+timeout liberta-a e o heartbeat seguinte substitui o espaço usado pelo valor
+que a réplica reporta. `Catalog` sincroniza a entrada, as confirmações, o
+estado e a gravação atómica. O hub protege as chaves, tokens e subscrições;
+cada callback de mensagem autentica a ligação antes de chamar o líder. O
+processo da réplica sincroniza as escritas aos chunks e ao contador de espaço,
+e encadeia os envios no WebSocket, porque `java.net.http.WebSocket` recusa um
+envio enquanto o anterior está pendente. A réplica só volta a esperar 1 s
+depois de uma ligação que o hub manteve aberta mais de `PERIODO_HB_MS`.
 
 ## Limites deste sprint
 

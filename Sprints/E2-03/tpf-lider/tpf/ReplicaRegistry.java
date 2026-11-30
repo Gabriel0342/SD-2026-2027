@@ -58,7 +58,7 @@ public final class ReplicaRegistry {
             throw new IllegalArgumentException("invalid heartbeat");
         Replica r = replicas.computeIfAbsent(id, Replica::new);
         State before = r.state;
-        r.used = Math.max(r.used, used); // Usage is monotonic in this sprint (DELETE is out of scope).
+        r.used = used; // The replica's own count replaces ACK estimates, so an ACKed chunk is never counted twice.
         r.quota = quota;
         r.chunks = chunks;
         State after = convert(r.monitor.onHeartbeat(System.currentTimeMillis()));
@@ -72,7 +72,7 @@ public final class ReplicaRegistry {
         Collection<Placement.Candidate> candidates = new ArrayList<>();
         long now = System.currentTimeMillis();
         for (Replica r : replicas.values()) {
-            if (convert(r.monitor.state(now)) == State.VIVA) {
+            if (convert(r.monitor.state(now)) != State.MORTA) { // E2-03: candidates are the replicas not MORTA
                 long free = r.quota - r.used - r.reserved;
                 if (free > 0) candidates.add(new Placement.Candidate(r.id, free));
             }
@@ -92,7 +92,8 @@ public final class ReplicaRegistry {
         Replica r = replicas.get(replicaId);
         if (r == null) return false;
         long bytes = reservation == null ? size : reservation.bytes;
-        r.reserved = Math.max(0, r.reserved - bytes);
+        // A late ACK's reservation was already released by its timeout: do not release it again.
+        if (reservation != null) r.reserved = Math.max(0, r.reserved - bytes);
         r.used = r.used > Long.MAX_VALUE - bytes ? Long.MAX_VALUE : r.used + bytes;
         r.chunks++;
         return true;
