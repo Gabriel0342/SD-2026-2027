@@ -14,6 +14,7 @@
     .\executar.ps1 -ArchiveCheck -ArchiveArgs @('pasta-lider', 'dados-replica-a')
     .\executar.ps1 -Selagem 2000            # seal chunks 2 s after the first record
     .\executar.ps1 -ChunkMax 16384          # seal chunks at 16 KB
+    .\executar.ps1 -EsperaManifesto 10000   # manifest wait of the total recovery (default here: 35000)
     .\executar.ps1 -RegistarComandos        # register the slash commands again
 
     If PowerShell blocks the script:
@@ -26,7 +27,10 @@ param(
     [string[]]$ArchiveArgs = @(),
     [switch]$RegistarComandos,  # -Dtpf.registarComandos=true
     [int]$Selagem,              # -Dtpf.selagem=<ms>   (SELAGEM_MS, default 5000)
-    [int]$ChunkMax              # -Dtpf.chunkMax=<bytes> (CHUNK_MAX_BYTES, default 65536)
+    [int]$ChunkMax,             # -Dtpf.chunkMax=<bytes> (CHUNK_MAX_BYTES, default 65536)
+    # -Dtpf.esperaManifesto=<ms> (ESPERA_MANIFESTO_MS, default 10000). A replica reconnects with an
+    # exponential backoff of up to 30 s, so the total recovery trials wait 35 s for every replica.
+    [int]$EsperaManifesto = 35000
 )
 
 $ErrorActionPreference = 'Stop'
@@ -89,6 +93,7 @@ if ($Test) {
     $mvnArgs = @('-pl', 'tpf-lider', 'exec:java')
     if ($PSBoundParameters.ContainsKey('Selagem'))  { $mvnArgs += "-Dtpf.selagem=$Selagem" }
     if ($PSBoundParameters.ContainsKey('ChunkMax')) { $mvnArgs += "-Dtpf.chunkMax=$ChunkMax" }
+    $mvnArgs += "-Dtpf.esperaManifesto=$EsperaManifesto"
     if ($RegistarComandos)                          { $mvnArgs += '-Dtpf.registarComandos=true' }
 }
 

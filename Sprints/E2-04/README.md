@@ -43,6 +43,7 @@ qualquer resposta para `tpf-lider`.
 
 | Mensagem | Direção | Função |
 |---|---|---|
+| `HB;<replica>;<hb>;<quota>;<usados>;<nChunks>;<versaoManifesto>` | réplica → líder | heartbeat a cada `PERIODO_HB_MS`; `<hb>` é o instante de envio (ms) |
 | `FETCH;<pedido>;<chunkId>` | líder → `tpf-r-<id>` | pede um chunk cifrado |
 | `DATA;<replica>;<pedido>;<chunkId>;<versaoChave>;<salt>;<nonce>;<dados>` | réplica → líder | responde ao FETCH |
 | `DELETE;<chunkId>` | líder → réplica | remove `.bin` e `.hdr` |
@@ -64,7 +65,9 @@ O `Reconciler` corre num executor próprio, pela seguinte ordem:
 1. Conta as cópias em réplicas `VIVA` ou `SUSPEITA` (nunca `MORTA`), prioriza
    chunks com menos cópias e repara até `REPARACOES_POR_RONDA`. Usa `selados/`
    quando disponível; caso contrário faz `FETCH` e verifica o SHA-256 antes de
-   reenviar `STORE`.
+   reenviar `STORE`. Cada `STORE` de reparação regista
+   `REPARACAO;<chunkId>;<origem>;<destino>`, em que a origem é `selados` ou a
+   réplica que respondeu ao `FETCH` e o destino é a réplica que recebe a cópia.
 2. Remove cópias acima de R, primeiro das réplicas com menos espaço livre.
    Inventários incorporam cópias conhecidas e provocam `DELETE` das desconhecidas.
 3. Usa um desafio de posse pré-calculado, de utilização única, por ronda.
@@ -72,6 +75,11 @@ O `Reconciler` corre num executor próprio, pela seguinte ordem:
    consumidos ficam registados em `desafios-usados.txt`.
 4. Publica uma nova versão do manifesto sempre que o catálogo muda ou quando
    expira o intervalo periódico. A versão atual fica em `manifesto.version`.
+
+Os estados das réplicas seguem a Figura 3 do enunciado: `SUSPEITA` sem heartbeat
+durante 3 × `PERIODO_HB_MS` (6 s) e `MORTA` sem heartbeat durante `MORTA_MS`
+(30 s). Cada transição regista o evento `SUSPEITA` ou `MORTA` com o id da
+réplica; o regresso de uma réplica `MORTA` regista `REGRESSO`.
 
 O catálogo mantém o formato de texto do E2-03:
 
@@ -90,18 +98,38 @@ alterações; uma alteração ao catálogo publica imediatamente na ronda seguin
 ## Recuperação
 
 `/recuperar <de> <ate>` seleciona os chunks sobrepostos no catálogo e lê apenas
-das réplicas. Tenta as réplicas não mortas pela atividade de heartbeat, verifica
-o hash antes da autenticação GCM, contorna cópias corrompidas e devolve os
-registos ordenados por LSN. Registos indisponíveis são indicados como LSN em
-falta; `selados/` e `registos.log` não são fontes desta recuperação.
+das réplicas. Pede cada chunk primeiro à réplica não `MORTA` com menor tempo de
+resposta nos últimos heartbeats: o `HeartbeatMonitor` guarda, para os últimos 5
+heartbeats, a diferença entre o instante de chegada e o `<hb>` (instante de
+envio). Os ensaios correm na mesma máquina, como pede o enunciado, pelo que os
+relógios são comparáveis. Verifica o hash antes da autenticação GCM, contorna
+cópias corrompidas e devolve os registos ordenados por LSN. Registos
+indisponíveis são indicados como LSN em falta; `selados/` e `registos.log` não
+são fontes desta recuperação.
 
-Se `master.key` existir e `catalogo.txt` não, o arranque total solicita
-manifestos, valida o hash e a tag GCM, escolhe a versão autenticada mais alta,
-incorpora inventários, recupera todos os chunks e reescreve atomicamente
-`catalogo.txt` e `registos.log`. A numeração recomeça após o último LSN
-recuperado. Registos ainda no chunk aberto ou sem ACK de durabilidade podem
-perder-se: com as predefinições, a janela indicada é aproximadamente
-`SELAGEM_MS + ACK_TIMEOUT_MS = 9 s`.
+A recuperação total corre quando o líder arranca com `master.key` e
+`replicas.txt` mas sem `catalogo.txt`. O líder cria um `catalogo.txt` vazio logo
+no primeiro arranque: reiniciar antes da primeira selagem, ou arrancar com uma
+`master.key` criada à mão, é um arranque normal e não uma recuperação. A
+recuperação solicita manifestos, valida o hash e a tag GCM, escolhe a versão
+autenticada mais alta, incorpora inventários, recupera todos os chunks e
+reescreve atomicamente `catalogo.txt` e `registos.log`. A numeração recomeça
+após o último LSN recuperado.
+
+Registos ainda no chunk aberto ou sem ACK de durabilidade podem perder-se: com
+as predefinições, a janela indicada é aproximadamente
+`SELAGEM_MS + ACK_TIMEOUT_MS = 9 s`. Por isso, um chunk que nenhuma réplica
+devolva não interrompe a recuperação: fica registado em `ERRO` e é retirado do
+catálogo. Se os seus LSN ficarem entre registos recuperados, são declarados em
+`lsn-perdidos.txt`, os únicos saltos que o `registos.log` aceita ao arrancar.
+Se todas as réplicas registadas responderem e nenhuma tiver manifesto, o líder
+anterior nunca chegou a publicar nenhum, e o líder arranca com o catálogo vazio.
+
+Uma réplica volta a ligar-se com espera exponencial até 30 s
+(`BACKOFF_MAX_MS`), mais do que os 10 s de `ESPERA_MANIFESTO_MS`. Nos ensaios de
+recuperação total (11(a) e 11(e)) usa-se `-Dtpf.esperaManifesto=35000`, que o
+`executar.ps1` passa por omissão. As réplicas registadas que não se liguem
+dentro da espera ficam indicadas num evento `ERRO`.
 
 ## Concorrência
 
@@ -130,11 +158,11 @@ Todos os parâmetros configuráveis usam `-Dtpf.*`.
 | `tpf.r` | 3 (pode ser alterado por `/config r <n>`) |
 | `tpf.reconciliacao` | 5000 ms |
 | `tpf.manifesto` | 60000 ms |
-| `tpf.esperaManifesto` | 10000 ms |
+| `tpf.esperaManifesto` | 10000 ms (35000 nos ensaios, via `executar.ps1`) |
 | `tpf.reparacoes` | 20 por ronda |
 | Desafios por chunk / bytes por desafio | 8 / 1024 |
 | `tpf.ackTimeout` / `tpf.selagem` | 4000 / 5000 ms |
-| `tpf.alfa`, `tpf.periodo`, `tpf.suspeita`, `tpf.morta` | 1.0 / 2000 / 6000 / 10000 |
+| `tpf.alfa`, `tpf.periodo`, `tpf.suspeita`, `tpf.morta` | 1.0 / 2000 / 6000 (3 × período) / 30000 |
 | `tpf.chunkMax`, `tpf.pad`, `tpf.margem`, `tpf.porto` | 65536 / 4096 / 65536 / 8765 |
 
 ## Experiências e relatório
@@ -143,6 +171,15 @@ Todos os parâmetros configuráveis usam `-Dtpf.*`.
 ocupação/desvio-padrão, reparações, zero-knowledge e integridade. Para a primeira
 secção usa as linhas `REGISTO` e `SELADO` de `eventos-lider.txt` como execução
 de referência. As réplicas guardam `quota.txt` para permitir medir a ocupação.
+
+A secção 4 (reparações) trata cada linha `<replica>;<instante>` de `falhas.txt`
+assim. Os chunks que a réplica tinha são os confirmados por um `ACK` ou
+`INVENTARIO` seu antes da falha. O instante de `MORTA` é o primeiro evento
+`MORTA` dessa réplica depois da falha. Contam as `REPARACAO` desses chunks entre
+`MORTA` e o `REGRESSO` da réplica. O último `ACK` é o `ACK` mais tardio do chunk
+reparado pela réplica de destino de cada `REPARACAO`. O relatório indica o
+início da reparação após a falha, a duração de `MORTA` ao último `ACK` e o
+número de chunks reparados.
 
 Os ensaios seguintes exigem um servidor Discord, quatro ou mais processos de
 réplica e a execução manual das falhas indicadas. Não foram executados nesta

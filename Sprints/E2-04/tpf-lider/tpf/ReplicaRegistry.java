@@ -8,20 +8,30 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Consumer;
 
 /** Thread-safe view of the registered replicas and their effective free space. */
 public final class ReplicaRegistry {
     public enum State { VIVA, SUSPEITA, MORTA }
 
+    /** Receives every state transition of a replica, when it is detected. */
+    @FunctionalInterface
+    public interface StateListener {
+        void changed(String id, State before, State after);
+    }
+
     public static final class Snapshot {
         public final String id;
         public final long quota, used, reserved, lastHeartbeat;
+        /** Average response time of the last heartbeats (ms); Long.MAX_VALUE before the first one. */
+        public final long responseTimeMs;
+        /** Manifest version the replica announced in its last heartbeat. */
+        public final long manifestVersion;
         public final int chunks;
         public final State state;
         Snapshot(Replica replica) {
             id = replica.id; quota = replica.quota; used = replica.used; reserved = replica.reserved;
             lastHeartbeat = replica.monitor.lastHeartbeat(); chunks = replica.chunks;
+            responseTimeMs = replica.monitor.responseTimeMs(); manifestVersion = replica.manifestVersion;
             state = replica.state;
         }
         public long free() { return Math.max(0, quota - used - reserved); }
@@ -30,7 +40,7 @@ public final class ReplicaRegistry {
     private static final class Replica {
         final String id;
         final HeartbeatMonitor monitor = new HeartbeatMonitor();
-        long quota, used, reserved;
+        long quota, used, reserved, manifestVersion;
         int chunks;
         State state = State.MORTA;
         Replica(String id) { this.id = id; }
@@ -45,25 +55,38 @@ public final class ReplicaRegistry {
     private final Map<String, Replica> replicas = new LinkedHashMap<>();
     private final Map<String, Reservation> reservations = new HashMap<>(); // key = chunkId + '|' + replicaId
     private final Placement placement = new Placement(Wire.ALFA, Wire.MARGEM_BYTES);
-    private final Consumer<String> events;
+    private final StateListener events;
 
-    public ReplicaRegistry(Consumer<String> events) { this.events = events == null ? ignored -> { } : events; }
+    public ReplicaRegistry(StateListener events) {
+        this.events = events == null ? (id, before, after) -> { } : events;
+    }
 
     public synchronized void registerKnown(String id) {
         replicas.computeIfAbsent(id, Replica::new);
     }
 
-    public synchronized void onHeartbeat(String id, long used, long quota, int chunks) {
-        if (id == null || id.isBlank() || used < 0 || quota < 0 || used > quota || chunks < 0)
+    /** Applies an authenticated HB: space, chunk count, announced manifest version and response time. */
+    public void onHeartbeat(Wire.Hb hb) {
+        update(hb.replica(), hb.usados(), hb.quota(), hb.nChunks(), hb.hb(), hb.versaoManifesto());
+    }
+
+    /** Test convenience: a heartbeat that arrives the moment it is sent, with no manifest. */
+    void onHeartbeat(String id, long used, long quota, int chunks) {
+        update(id, used, quota, chunks, System.currentTimeMillis(), 0);
+    }
+
+    private synchronized void update(String id, long used, long quota, int chunks, long sentAt, long manifestVersion) {
+        if (id == null || id.isBlank() || used < 0 || quota < 0 || used > quota || chunks < 0 || manifestVersion < 0)
             throw new IllegalArgumentException("invalid heartbeat");
         Replica r = replicas.computeIfAbsent(id, Replica::new);
         State before = r.state;
         r.used = used; // The replica's own count replaces ACK estimates, so an ACKed chunk is never counted twice.
         r.quota = quota;
         r.chunks = chunks;
-        State after = convert(r.monitor.onHeartbeat(System.currentTimeMillis()));
+        r.manifestVersion = manifestVersion;
+        State after = convert(r.monitor.onHeartbeat(sentAt));
         r.state = after;
-        if (before != after) events.accept(id + " " + before + " -> " + after);
+        if (before != after) events.changed(id, before, after);
     }
 
     /** Atomically selects replicas and reserves their capacity before returning. */
@@ -72,7 +95,7 @@ public final class ReplicaRegistry {
         Collection<Placement.Candidate> candidates = new ArrayList<>();
         long now = System.currentTimeMillis();
         for (Replica r : replicas.values()) {
-            if (convert(r.monitor.state(now)) != State.MORTA) { // E2-03: candidates are the replicas not MORTA
+            if (convert(r.monitor.estado(now)) != State.MORTA) { // E2-03: candidates are the replicas not MORTA
                 long free = r.quota - r.used - r.reserved;
                 if (free > 0) candidates.add(new Placement.Candidate(r.id, free));
             }
@@ -130,11 +153,11 @@ public final class ReplicaRegistry {
 
     public synchronized void atualizarEstados(long agora) {
         for (Replica r : replicas.values()) {
-            State current = convert(r.monitor.state(agora));
+            State current = convert(r.monitor.estado(agora));
             State previous = r.state;
             if (current != previous) {
                 r.state = current;
-                events.accept(r.id + " " + previous + " -> " + current);
+                events.changed(r.id, previous, current);
             }
         }
     }

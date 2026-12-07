@@ -28,6 +28,7 @@ public final class AllTests {
         ChunkCryptoTest.run();
         LeaderWritePathTest.run();
         E203CoreTest.run();
+        E204FixesTest.run();
 
         System.out.println();
         System.out.println("All " + TestSupport.passed + " checks passed.");

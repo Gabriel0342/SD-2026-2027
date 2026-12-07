@@ -27,7 +27,7 @@ final class E203CoreTest {
     }
 
     private static void suspectCandidatesAndSpace() throws Exception {
-        ReplicaRegistry registry = new ReplicaRegistry(ignored -> { });
+        ReplicaRegistry registry = new ReplicaRegistry((id, before, after) -> { });
         registry.onHeartbeat("a", 0, 1_000_000, 0);
         Thread.sleep(Wire.SUSPEITA_MS + 100);
         TestSupport.check(registry.estado("a") == ReplicaRegistry.State.SUSPEITA
@@ -80,7 +80,7 @@ final class E203CoreTest {
     }
 
     private static void reservationAtomicity() throws Exception {
-        ReplicaRegistry registry = new ReplicaRegistry(ignored -> { });
+        ReplicaRegistry registry = new ReplicaRegistry((id, before, after) -> { });
         registry.onHeartbeat("a", 0, 150_000, 0);
         registry.onHeartbeat("b", 0, 150_000, 0);
         CountDownLatch start = new CountDownLatch(1);
@@ -129,7 +129,7 @@ final class E203CoreTest {
         Path dir = TestSupport.tempDir("tpf-e204-excess-");
         try {
             Catalog catalog = new Catalog(dir.resolve("catalogo.txt"));
-            ReplicaRegistry registry = new ReplicaRegistry(ignored -> { });
+            ReplicaRegistry registry = new ReplicaRegistry((id, before, after) -> { });
             String chunkId = "e".repeat(64);
             catalog.adicionar(chunkId, 1, 1, 4096);
             for (String id : List.of("replica-a", "replica-b", "replica-c", "replica-d", "replica-e")) {
@@ -192,7 +192,7 @@ final class E203CoreTest {
     }
 
     private static void faultInjectionProperties() throws Exception {
-        ReplicaRegistry registry = new ReplicaRegistry(ignored -> { });
+        ReplicaRegistry registry = new ReplicaRegistry((id, before, after) -> { });
         registry.onHeartbeat("fault-a", 0, 100_000, 0);
         System.setProperty("tpf.falha1", "true");
         try {

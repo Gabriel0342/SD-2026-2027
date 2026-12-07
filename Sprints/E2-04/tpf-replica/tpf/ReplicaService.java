@@ -37,6 +37,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /** Opaque storage service for one volunteer replica. */
@@ -52,6 +53,8 @@ public final class ReplicaService {
         Thread t = new Thread(r, "tpf-replica-timer"); t.setDaemon(true); return t;
     });
     private final AtomicLong used = new AtomicLong();
+    /** Number of chunks (.bin files) stored, announced as <nChunks> in every HB. */
+    private final AtomicInteger chunkCount = new AtomicInteger();
     private final AtomicBoolean stopping = new AtomicBoolean();
     private final Object storeLock = new Object();
     private volatile WebSocket socket;
@@ -68,10 +71,13 @@ public final class ReplicaService {
         this.eventsFile = dir.resolve("eventos-" + id + ".txt");
         this.keys = loadOrCreateKeys(dir);
         long chunkBytes;
+        List<Path> chunkFiles;
         try (var files = Files.list(dir)) {
-            chunkBytes = files.filter(p -> p.getFileName().toString().endsWith(".bin"))
-                    .mapToLong(p -> { try { return Files.size(p); } catch (IOException e) { throw new IllegalStateException(e); } }).sum();
+            chunkFiles = files.filter(p -> p.getFileName().toString().matches("[0-9a-f]{64}\\.bin")).toList();
         }
+        chunkBytes = chunkFiles.stream()
+                .mapToLong(p -> { try { return Files.size(p); } catch (IOException e) { throw new IllegalStateException(e); } }).sum();
+        chunkCount.set(chunkFiles.size());
         long manifestBytes = Files.exists(dir.resolve("manifesto.bin")) ? Files.size(dir.resolve("manifesto.bin")) : 0;
         used.set(chunkBytes + manifestBytes);
     }
@@ -225,6 +231,7 @@ public final class ReplicaService {
             writeAtomic(hdrFile, header);
             writeAtomic(binFile, bin); // commit point; ACK is sent only after both atomic moves
             used.addAndGet(bin.length);
+            chunkCount.incrementAndGet();
         }
         log("STORE " + chunkId);
         if (!Boolean.getBoolean("tpf.falha3")) sendAck(ws, chunkId, hash);
@@ -236,8 +243,9 @@ public final class ReplicaService {
 
     private void sendHeartbeat(WebSocket ws) {
         if (!authenticated || ws != socket || ws.isOutputClosed()) return;
-        send(ws, "PUB;" + Wire.TOPICO_LIDER + ";HB;" + id + ";" + used.get() + ";" + quota
-                + ";" + manifestVersion());
+        // <hb> is the sending instant: the leader measures the heartbeat's response time from it.
+        Wire.Hb hb = new Wire.Hb(id, System.currentTimeMillis(), quota, used.get(), chunkCount.get(), manifestVersion());
+        send(ws, "PUB;" + Wire.TOPICO_LIDER + ";" + hb.encode());
     }
 
     private void sendInventory(WebSocket ws) {
@@ -273,8 +281,11 @@ public final class ReplicaService {
             long bytes = Files.exists(binFile) ? Files.size(binFile) : 0;
             boolean removed = Files.deleteIfExists(binFile);
             Files.deleteIfExists(hdrFile);
-            if (removed) used.addAndGet(-bytes);
-            if (removed) log("REMOVIDO " + chunkId);
+            if (removed) {
+                used.addAndGet(-bytes);
+                chunkCount.decrementAndGet();
+                log("REMOVIDO " + chunkId);
+            }
         }
     }
 

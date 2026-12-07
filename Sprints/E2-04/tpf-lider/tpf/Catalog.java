@@ -89,6 +89,13 @@ public final class Catalog {
         return true;
     }
 
+    /** Forgets a chunk that no replica can return any more (lost in a total recovery). */
+    public synchronized boolean remover(String chunkId) throws IOException {
+        if (entries.remove(chunkId) == null) return false;
+        gravarAtomico();
+        return true;
+    }
+
     public synchronized void marcarDuravel(String chunkId) throws IOException {
         Entry entry = require(chunkId);
         if (!"DURAVEL".equals(entry.state())) {

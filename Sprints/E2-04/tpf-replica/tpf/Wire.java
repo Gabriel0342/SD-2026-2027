@@ -8,8 +8,10 @@ public final class Wire {
     public static volatile int R = positiveInt("tpf.r", 3);
     public static final double ALFA = nonNegativeDouble("tpf.alfa", 1.0);
     public static final long PERIODO_HB_MS = positiveLong("tpf.periodo", 2_000);
-    public static final long SUSPEITA_MS = positiveLong("tpf.suspeita", 6_000);
-    public static final long MORTA_MS = positiveLong("tpf.morta", 10_000);
+    /** SUSPEITA after 3 missed heartbeats (3 x PERIODO_HB_MS), as in the specification. */
+    public static final long SUSPEITA_MS = positiveLong("tpf.suspeita", 3 * PERIODO_HB_MS);
+    /** MORTA after MORTA_MS without heartbeats: 30 s in the specification (Epic 2, "Temporização"). */
+    public static final long MORTA_MS = positiveLong("tpf.morta", 30_000);
     public static final long TOKEN_VALIDADE_MS = positiveLong("tpf.tokenValidade", 600_000);
     public static final long ACK_TIMEOUT_MS = positiveLong("tpf.ackTimeout", 4_000);
     public static final int CHUNK_MAX_BYTES = positiveInt("tpf.chunkMax", 65_536);
@@ -46,6 +48,23 @@ public final class Wire {
     /** Splits protocol fields while preserving empty trailing fields. */
     public static String[] fields(String message) { return message.split(";", -1); }
     public static String text(byte[] bytes) { return new String(bytes, StandardCharsets.UTF_8); }
+
+    /**
+     * HB;<replica>;<hb>;<quota>;<usados>;<nChunks>;<versaoManifesto>, published by each replica every
+     * PERIODO_HB_MS. hb is the instant (ms) the replica sent it: the leader subtracts it from the
+     * arrival time to get the heartbeat's response time.
+     */
+    public record Hb(String replica, long hb, long quota, long usados, int nChunks, long versaoManifesto) {
+        public String encode() {
+            return "HB;" + replica + ";" + hb + ";" + quota + ";" + usados + ";" + nChunks + ";" + versaoManifesto;
+        }
+        public static Hb decode(String value) {
+            String[] f = fields(value);
+            require(f, "HB", 7);
+            return new Hb(f[1], Long.parseLong(f[2]), Long.parseLong(f[3]), Long.parseLong(f[4]),
+                    Integer.parseInt(f[5]), Long.parseLong(f[6]));
+        }
+    }
 
     public record Fetch(String pedido, String chunkId) {
         public String encode() { return "FETCH;" + pedido + ";" + chunkId; }

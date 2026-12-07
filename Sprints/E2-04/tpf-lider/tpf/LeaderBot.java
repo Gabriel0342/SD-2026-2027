@@ -83,6 +83,7 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
     static final String LOG_FILE = "registos.log";
     static final String EVENTS_FILE = "eventos-lider.txt";
     static final String SEALED_DIR = "selados";
+    static final String CATALOG_FILE = "catalogo.txt";
 
     /**
      * Length of each synthetic /rajada text. With about 440 bytes per serialized
@@ -215,15 +216,25 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
     LeaderBot(Path dataDir) throws IOException {
         Files.createDirectories(dataDir);
         this.dataDir = dataDir.toAbsolutePath().normalize();
+        // Total recovery: the leader lost its disk and starts with only master.key and replicas.txt.
         this.recoverOnStartup = Files.exists(dataDir.resolve(MASTER_KEY_FILE))
-                && !Files.exists(dataDir.resolve("catalogo.txt"));
+                && Files.exists(dataDir.resolve(PubSubHub.REPLICAS_FILE))
+                && !Files.exists(dataDir.resolve(CATALOG_FILE));
         this.recoveryInitializing = recoverOnStartup;
         this.crypto = new ChunkCrypto(MasterKey.loadOrCreate(dataDir.resolve(MASTER_KEY_FILE)), Wire.KEY_VERSION);
         this.events = new EventLog(dataDir.resolve(EVENTS_FILE));
-        this.catalog = new Catalog(dataDir.resolve("catalogo.txt"));
+        this.catalog = new Catalog(dataDir.resolve(CATALOG_FILE));
+        // catalogo.txt exists from the first start on, so restarting before the first chunk is
+        // sealed is a normal start and is never mistaken for a lost disk.
+        if (!recoverOnStartup && !Files.exists(dataDir.resolve(CATALOG_FILE))) catalog.gravarAtomico();
         this.manifestoVersionFile = dataDir.resolve("manifesto.version");
         this.manifestVersion = readManifestVersion();
-        this.replicaRegistry = new ReplicaRegistry(detail -> events.log("ESTADO", detail));
+        this.replicaRegistry = new ReplicaRegistry((id, before, after) -> {
+            // SUSPEITA and MORTA are events of the specification; other transitions keep ESTADO.
+            if (after == ReplicaRegistry.State.SUSPEITA || after == ReplicaRegistry.State.MORTA)
+                events.log(after.name(), id);
+            else events.log("ESTADO", id + " " + before + " -> " + after);
+        });
         this.recovery = new Recovery(this);
         this.sealedStore = new SealedStore(dataDir.resolve(SEALED_DIR));
         sealedStore.deleteLeftoverTempFiles();
@@ -240,6 +251,9 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         List<Registo> unsealed = new ArrayList<>();
         try {
             sealed = sealedLsnRanges();
+            // The catalog lists sealed chunks too. After a total recovery selados/ is empty, and
+            // without this every recovered record would be sealed a second time.
+            for (Catalog.Entry entry : catalog.entries()) sealed.merge(entry.lsnFrom, entry.lsnTo, Math::max);
             this.registoLog = RegistoLog.open(dataDir.resolve(LOG_FILE), registo -> {
                 if (!isCovered(sealed, registo.lsn)) {
                     unsealed.add(registo);
@@ -316,14 +330,15 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
             if (f.length == 0) return;
             switch (f[0]) {
                 case "HB" -> {
-                    if ((f.length != 4 && f.length != 5) || !inbound.replicaId().equals(f[1])) {
+                    Wire.Hb hb = Wire.Hb.decode(inbound.message());
+                    if (!inbound.replicaId().equals(hb.replica())) {
                         events.log(EventLog.ERRO, "HB rejeitado id=" + inbound.replicaId()); return;
                     }
                     boolean wasDead = replicaRegistry.snapshots().stream()
-                            .anyMatch(replica -> replica.id.equals(f[1]) && replica.lastHeartbeat > 0
+                            .anyMatch(replica -> replica.id.equals(hb.replica()) && replica.lastHeartbeat > 0
                                     && replica.state == ReplicaRegistry.State.MORTA);
-                    replicaRegistry.onHeartbeat(f[1], Long.parseLong(f[2]), Long.parseLong(f[3]), 0);
-                    if (wasDead) returnedReplicas.add(f[1]);
+                    replicaRegistry.onHeartbeat(hb);
+                    if (wasDead) returnedReplicas.add(hb.replica());
                 }
                 case "INVENTARIO" -> {
                     Wire.Inventario inventory = Wire.Inventario.decode(inbound.message());
@@ -482,23 +497,21 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
                 sealed = null;
             }
             if (sealed == null) {
-                sealed = fetchChunk(entry.chunkId, entry.replicas(), true);
-                origin = "FETCH";
-                if (sealed == null) {
+                FetchedChunk fetched = fetchChunk(entry.chunkId, entry.replicas(), true);
+                if (fetched == null) {
                     events.log(EventLog.ERRO, "cannot repair chunk " + entry.chunkId + ": no readable replica");
                     continue;
                 }
+                sealed = fetched.sealed();
+                origin = fetched.replica();
+                // fetchChunk already checked it; the bytes are never sent on without a matching hash.
                 if (!ChunkCrypto.sha256Hex(sealed.ciphertext).equals(entry.chunkId)) {
-                    events.log("INTEGRIDADE", entry.chunkId + " fetched source");
+                    events.log("INTEGRIDADE", entry.chunkId + " " + origin);
                     continue;
                 }
             }
-            int before = entry.replicas().size();
-            replicateEntry(entry, sealed);
-            if (entry.replicas().size() > before) {
-                events.log("REPARACAO", entry.chunkId + " " + origin + " "
-                        + entry.replicas().stream().filter(id -> !live.contains(id)).findFirst().orElse("destino"));
-            }
+            // REPARACAO;<chunkId>;<origem>;<destino> is logged for each STORE sent (see replicateEntry).
+            replicateEntry(entry, sealed, origin);
         }
     }
 
@@ -622,16 +635,28 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         events.log("MANIFESTO", Long.toString(nextVersion));
     }
 
-    private ChunkCrypto.Sealed fetchChunk(String chunkId, Set<String> replicaIds) throws Exception {
-        return fetchChunk(chunkId, replicaIds, false);
+    /** A chunk read from a replica and verified, with the replica that returned it. */
+    private record FetchedChunk(String replica, ChunkCrypto.Sealed sealed) { }
+
+    /** Lowest response time of the last heartbeats first; the most recent heartbeat breaks ties. */
+    static java.util.Comparator<String> fastestFirst(Map<String, ReplicaRegistry.Snapshot> snapshots) {
+        return java.util.Comparator.<String>comparingLong(id -> snapshots.get(id).responseTimeMs)
+                .thenComparingLong(id -> -snapshots.get(id).lastHeartbeat);
     }
 
-    private ChunkCrypto.Sealed fetchChunk(String chunkId, Set<String> replicaIds, boolean authenticate) throws Exception {
+    /**
+     * pedirChunk: sends FETCH to the non-MORTA replicas that hold the chunk, the one with the lowest
+     * heartbeat response time first, until one returns bytes whose SHA-256 is the chunkId (checked
+     * before decrypting) and, with authenticate, whose GCM tag verifies. A wrong copy logs
+     * INTEGRIDADE; no answer within ACK_TIMEOUT_MS just moves on. Null when no replica succeeds.
+     */
+    private FetchedChunk fetchChunk(String chunkId, Set<String> replicaIds, boolean authenticate)
+            throws InterruptedException, GeneralSecurityException {
         Map<String, ReplicaRegistry.Snapshot> snapshots = new java.util.HashMap<>();
         for (ReplicaRegistry.Snapshot snapshot : replicaRegistry.snapshots()) snapshots.put(snapshot.id, snapshot);
         List<String> ordered = replicaIds.stream()
                 .filter(id -> snapshots.containsKey(id) && snapshots.get(id).state != ReplicaRegistry.State.MORTA)
-                .sorted(java.util.Comparator.comparingLong(id -> -snapshots.get(id).lastHeartbeat))
+                .sorted(fastestFirst(snapshots))
                 .toList();
         for (String replica : ordered) {
             String requestId = UUID.randomUUID().toString();
@@ -646,14 +671,22 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
                     events.log(EventLog.ERRO, "FETCH response does not match request " + requestId);
                     continue;
                 }
-                byte[] ciphertext = Wire.unb64(data.dados());
+                byte[] ciphertext;
+                ChunkCrypto.Sealed sealed;
+                try {
+                    ciphertext = Wire.unb64(data.dados());
+                    sealed = new ChunkCrypto.Sealed(chunkId, data.versaoChave(), Wire.unb64(data.salt()),
+                            Wire.unb64(data.nonce()), ciphertext);
+                } catch (IllegalArgumentException badBase64) {
+                    events.log("INTEGRIDADE", chunkId + " " + replica);
+                    recoveryIntegrityFailures.get().add(chunkId + "@" + replica);
+                    continue;
+                }
                 if (!ChunkCrypto.sha256Hex(ciphertext).equals(chunkId)) {
                     events.log("INTEGRIDADE", chunkId + " " + replica);
                     recoveryIntegrityFailures.get().add(chunkId + "@" + replica);
                     continue;
                 }
-                ChunkCrypto.Sealed sealed = new ChunkCrypto.Sealed(chunkId, data.versaoChave(), Wire.unb64(data.salt()),
-                        Wire.unb64(data.nonce()), ciphertext);
                 if (authenticate) {
                     try {
                         crypto.open(sealed);
@@ -664,8 +697,8 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
                     }
                 }
                 recoveryReplicaUse.get().add(replica);
-                return sealed;
-            } catch (TimeoutException ignored) {
+                return new FetchedChunk(replica, sealed);
+            } catch (TimeoutException | java.util.concurrent.ExecutionException noAnswer) {
                 // Try another live copy when this replica does not answer.
             } finally {
                 pendingFetches.remove(requestId);
@@ -679,13 +712,13 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         recoveryIntegrityFailures.get().clear();
         List<Registo> recovered = new ArrayList<>();
         for (Catalog.Entry entry : catalog.chunksEntre(lsnDe, lsnAte)) {
-            ChunkCrypto.Sealed sealed = fetchChunk(entry.chunkId, entry.replicas(), true);
-            if (sealed == null) {
+            FetchedChunk fetched = fetchChunk(entry.chunkId, entry.replicas(), true);
+            if (fetched == null) {
                 events.log("ERRO", "no valid replica for chunk " + entry.chunkId);
                 continue;
             }
             try {
-                Chunk chunk = Chunk.ler(crypto.open(sealed));
+                Chunk chunk = Chunk.ler(crypto.open(fetched.sealed()));
                 chunk.registos.stream().filter(r -> r.lsn >= lsnDe && r.lsn <= lsnAte).forEach(recovered::add);
             } catch (GeneralSecurityException | IllegalArgumentException e) {
                 events.log("INTEGRIDADE", entry.chunkId + " GCM");
@@ -719,8 +752,9 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
             recoverEverythingImpl();
         } catch (IOException | GeneralSecurityException | InterruptedException | RuntimeException e) {
             if (recoverOnStartup) {
+                // Without catalogo.txt the next start tries the total recovery again.
                 try {
-                    Files.deleteIfExists(dataDir.resolve("catalogo.txt"));
+                    Files.deleteIfExists(dataDir.resolve(CATALOG_FILE));
                 } catch (IOException cleanupFailure) {
                     e.addSuppressed(cleanupFailure);
                 }
@@ -729,18 +763,54 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         }
     }
 
+    /** The recovered records, sorted by LSN and without repeats, and the LSN ranges missing between them. */
+    record RecoveredLog(List<Registo> records, NavigableMap<Long, Long> lost) { }
+
+    /**
+     * Sorts the records read from the chunks by LSN, keeps one line per LSN (a record in two
+     * chunks appears once) and lists the ranges missing before the last recovered LSN: the
+     * records of chunks that no replica could return.
+     */
+    static RecoveredLog assembleRecoveredLog(List<Registo> recovered) {
+        List<Registo> sorted = new ArrayList<>(recovered);
+        sorted.sort(java.util.Comparator.comparingLong(record -> record.lsn));
+        List<Registo> unique = new ArrayList<>();
+        NavigableMap<Long, Long> lost = new TreeMap<>();
+        long expected = 1;
+        for (Registo record : sorted) {
+            if (record.lsn < expected) continue;                          // already taken from another chunk
+            if (record.lsn > expected) lost.put(expected, record.lsn - 1);
+            unique.add(record);
+            expected = record.lsn + 1;
+        }
+        return new RecoveredLog(List.copyOf(unique), lost);
+    }
+
     private void recoverEverythingImpl() throws IOException, GeneralSecurityException, InterruptedException {
+        PubSubHub server = hub;
+        if (server == null) throw new IOException("replica hub is unavailable");
+
+        // 1-2. Ask every replica for its manifest and collect the answers for ESPERA_MANIFESTO_MS.
+        // A replica that connects meanwhile also sends its manifest right after authenticating.
         receivedManifests.clear();
         collectingManifests = true;
-        PubSubHub server = hub;
         try {
-            if (server == null) throw new IOException("replica hub is unavailable");
-            String manifestRequest = UUID.randomUUID().toString();
-            server.publish(Wire.TOPICO_CTL, new Wire.ManifestoPedido(manifestRequest).encode());
+            server.publish(Wire.TOPICO_CTL, new Wire.ManifestoPedido(UUID.randomUUID().toString()).encode());
             Thread.sleep(Wire.ESPERA_MANIFESTO_MS);
         } finally {
             collectingManifests = false;
         }
+        Set<String> connected = server.authenticatedIds();
+        List<String> absent = server.registeredIds().keySet().stream()
+                .filter(id -> !connected.contains(id)).sorted().toList();
+        if (!absent.isEmpty()) {
+            // A replica reconnects with exponential backoff up to BACKOFF_MAX_MS, which may exceed the
+            // wait: its manifest and inventory are then missing (see -Dtpf.esperaManifesto in the README).
+            events.log(EventLog.ERRO, "total recovery: " + absent + " did not connect within ESPERA_MANIFESTO_MS="
+                    + Wire.ESPERA_MANIFESTO_MS + " ms (replicas retry every " + Wire.BACKOFF_MAX_MS + " ms at most)");
+        }
+
+        // 3. Accept the highest version that authenticates; old, tampered and forged ones are ignored.
         ReceivedManifest selected = null;
         byte[] manifestPlaintext = null;
         for (ReceivedManifest candidate : receivedManifests) {
@@ -763,11 +833,21 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
                         + " " + e.getMessage());
             }
         }
-        if (selected == null || manifestPlaintext == null) throw new IOException("no authentic manifest received");
-        catalog.deManifesto(manifestPlaintext);
-        manifestVersion = Math.max(manifestVersion, selected.manifesto().versao());
-        persistManifestVersion(manifestVersion);
+        if (selected != null && manifestPlaintext != null) {
+            // 4. Rebuild the catalog; the next version published is above the one recovered.
+            catalog.deManifesto(manifestPlaintext);
+            manifestVersion = Math.max(manifestVersion, selected.manifesto().versao());
+            persistManifestVersion(manifestVersion);
+        } else if (receivedManifests.isEmpty() && absent.isEmpty()) {
+            // Every registered replica answered and none holds a manifest: the lost leader never
+            // published one, so no chunk was ever catalogued and there is nothing to recover.
+            events.log(EventLog.ERRO, "total recovery: no replica holds a manifest; starting with an empty catalog");
+            catalog.gravarAtomico();
+        } else {
+            throw new IOException("no authentic manifest received");
+        }
 
+        // Inventories add the copies made after that manifest version and delete unknown chunks.
         receivedInventories.clear();
         String inventoryRequest = UUID.randomUUID().toString();
         collectingInventories = true;
@@ -780,30 +860,55 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
         for (Wire.Inventario inventory : receivedInventories) onInventario(inventory.replica(), inventory.chunkIds());
         recoveryInitializing = false;
 
+        // 5. Get every chunk of the catalog. A chunk that no replica returns is lost, which is
+        // expected for one sealed without DURAVEL (inside the durability window): it never aborts.
         List<Registo> records = new ArrayList<>();
         for (Catalog.Entry entry : catalog.entries()) {
-            ChunkCrypto.Sealed sealed;
+            FetchedChunk fetched = fetchChunk(entry.chunkId, entry.replicas(), true);
+            List<Registo> chunkRecords = null;
+            if (fetched != null) {
+                try {
+                    chunkRecords = Chunk.ler(crypto.open(fetched.sealed())).registos;
+                } catch (GeneralSecurityException | IllegalArgumentException e) {
+                    events.log("INTEGRIDADE", entry.chunkId + " " + fetched.replica());
+                }
+            }
+            if (chunkRecords == null) {
+                catalog.remover(entry.chunkId);   // no copy left: the reconciler must not try to repair it
+                events.log(EventLog.ERRO, "total recovery: chunk " + entry.chunkId + " (LSN " + entry.lsnFrom
+                        + "-" + entry.lsnTo + ", " + entry.state() + ", copies " + entry.replicas()
+                        + ") was returned by no replica; its records are lost");
+                continue;
+            }
+            records.addAll(chunkRecords);
             try {
-                sealed = fetchChunk(entry.chunkId, entry.replicas(), true);
-                if (sealed == null) throw new IOException("no replica returned chunk " + entry.chunkId);
-                prepareChallenges(sealed);
-                records.addAll(Chunk.ler(crypto.open(sealed)).registos);
-            } catch (Exception e) {
-                events.log("ERRO", "total recovery failed for " + entry.chunkId + ": " + e.getMessage());
-                throw new IOException("could not recover chunk " + entry.chunkId, e);
+                prepareChallenges(fetched.sealed());
+            } catch (IOException e) {
+                events.log(EventLog.ERRO, "possession challenges for " + entry.chunkId + " not saved: " + e.getMessage());
             }
         }
-        records.sort(java.util.Comparator.comparingLong(record -> record.lsn));
-        if (!records.isEmpty() && records.get(0).lsn != 1)
-            throw new IOException("total recovery starts at LSN " + records.get(0).lsn + " instead of 1");
-        for (int i = 1; i < records.size(); i++) {
-            if (records.get(i).lsn != records.get(i - 1).lsn + 1)
-                throw new IOException("recovered LSN gap between " + records.get(i - 1).lsn + " and " + records.get(i).lsn);
+
+        // 6. Rewrite registos.log atomically and resume after the last recovered LSN. Ranges lost
+        // between recovered records are declared first, so the log with those gaps can be opened.
+        RecoveredLog recovered = assembleRecoveredLog(records);
+        RegistoLog.writeLost(dataDir.resolve(LOG_FILE), recovered.lost());
+        replaceLog(recovered.records());
+        if (!recovered.lost().isEmpty()) {
+            List<String> ranges = new ArrayList<>();
+            recovered.lost().forEach((from, to) -> ranges.add(formatLsnRange(from, to)));
+            events.log(EventLog.ERRO, "total recovery: LSN " + String.join(", ", ranges) + " lost");
         }
-        replaceLog(records);
-        long from = records.isEmpty() ? 0 : records.get(0).lsn;
-        long to = records.isEmpty() ? 0 : records.get(records.size() - 1).lsn;
-        events.log("RECUPERADO", from + ";" + to + ";" + records.size());
+
+        // 7. RECUPERADO;<lsnDe>;<lsnAte>;<nRegistos>
+        List<Registo> log = recovered.records();
+        long from = log.isEmpty() ? 0 : log.get(0).lsn;
+        long to = log.isEmpty() ? 0 : log.get(log.size() - 1).lsn;
+        events.log("RECUPERADO", from + ";" + to + ";" + log.size());
+    }
+
+    /** True when this start is a total recovery (master.key and replicas.txt, but no catalogo.txt). */
+    boolean recoversOnStartup() {
+        return recoverOnStartup;
     }
 
     private synchronized void replaceLog(List<Registo> records) throws IOException {
@@ -845,10 +950,15 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
 
     private void replicateChunk(Chunk chunk, ChunkCrypto.Sealed sealed) throws IOException {
         Catalog.Entry entry = catalog.adicionar(sealed.id, chunk.firstLsn(), chunk.lastLsn(), sealed.ciphertext.length);
-        replicateEntry(entry, sealed);
+        replicateEntry(entry, sealed, null);
     }
 
-    private void replicateEntry(Catalog.Entry entry, ChunkCrypto.Sealed sealed) throws IOException {
+    /**
+     * Sends STORE until the chunk has R confirmed copies (at most MAX_RONDAS rounds).
+     * repairOrigin is null on the write path; for a repair it is where the bytes came from
+     * ("selados" or the replica that answered FETCH), logged in REPARACAO for each destination.
+     */
+    private void replicateEntry(Catalog.Entry entry, ChunkCrypto.Sealed sealed, String repairOrigin) throws IOException {
         // A retried replication keeps the copies already sent and confirmed.
         PendingChunk pending = pendingChunks.computeIfAbsent(sealed.id, ignored -> {
             PendingChunk created = new PendingChunk(sealed);
@@ -881,6 +991,8 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
                             events.log("STORE", sealed.id + " -> " + id);
                             pending.delivered.add(id);
                             if (server.publish(Wire.topicReplica(id), message) == 0) pending.delivered.remove(id);
+                            else if (repairOrigin != null)   // logged before its ACK: the ACK needs this lock
+                                events.log("REPARACAO", sealed.id + ";" + repairOrigin + ";" + id);
                         }
                     }
                     long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Wire.ACK_TIMEOUT_MS);
@@ -1423,7 +1535,9 @@ public class LeaderBot extends ListenerAdapter implements Closeable {
             long chunks = catalog.entries().stream().filter(e -> e.replicas().contains(replica.id)).count();
             status.append("• ").append(replica.id).append(": ").append(replica.state)
                     .append(" · ").append(replica.used).append('/').append(replica.quota).append(" bytes · ")
-                    .append(chunks).append(" chunks\n");
+                    .append(chunks).append(" chunks · manifesto v").append(replica.manifestVersion)
+                    .append(replica.responseTimeMs == Long.MAX_VALUE ? "" : " · resposta " + replica.responseTimeMs + " ms")
+                    .append('\n');
         }
         long under = 0, exact = 0, excess = 0;
         for (Catalog.Entry entry : catalog.entries()) {

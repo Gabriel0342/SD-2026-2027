@@ -10,6 +10,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 
 /**
@@ -21,6 +24,12 @@ import java.util.function.Consumer;
  * lost by a crash of the leader process.
  */
 final class RegistoLog implements Closeable {
+
+    /**
+     * File next to registos.log with the LSN ranges (lsnDe;lsnAte, one per line) that a total
+     * recovery could not get back from any replica. They are the only gaps registos.log may have.
+     */
+    static final String LOST_FILE = "lsn-perdidos.txt";
 
     private final Path file;
     private final FileChannel channel;
@@ -39,13 +48,15 @@ final class RegistoLog implements Closeable {
      * visitor in LSN order.
      *
      *   - LSNs must start at 1 and increase by exactly 1; anything else means the log
-     *     was corrupted or edited by hand, and the leader refuses to start.
+     *     was corrupted or edited by hand, and the leader refuses to start. The only
+     *     exception are the ranges listed in LOST_FILE by a total recovery.
      *   - Bytes after the last newline are the remains of an append interrupted by a
      *     crash. That record was never acknowledged (the reply only happens after
      *     fsync), so the incomplete line is cut off.
      */
     static RegistoLog open(Path file, Consumer<Registo> visitor) throws IOException {
         boolean existed = Files.exists(file);
+        NavigableMap<Long, Long> lost = readLost(file);
         long lastLsn = 0;
         long validBytes = 0;          // offset just after the last complete line
         long tornBytes = 0;           // bytes of an incomplete last line, if any
@@ -64,7 +75,8 @@ final class RegistoLog implements Closeable {
                     }
                     lineNumber++;
                     Registo registo = parseLine(line, lineNumber);
-                    if (registo.lsn != lastLsn + 1) {
+                    if (registo.lsn <= lastLsn
+                            || (registo.lsn != lastLsn + 1 && !covers(lost, lastLsn + 1, registo.lsn - 1))) {
                         throw new IllegalStateException("startup refused: " + file + " line " + lineNumber
                                 + " has LSN " + registo.lsn + " but LSN " + (lastLsn + 1) + " was expected");
                     }
@@ -94,6 +106,49 @@ final class RegistoLog implements Closeable {
             DurableFiles.forceDirectory(file.toAbsolutePath().getParent());
         }
         return new RegistoLog(file, channel, lastLsn);
+    }
+
+    /** The ranges declared in LOST_FILE (first LSN -> last LSN); empty when the file does not exist. */
+    static NavigableMap<Long, Long> readLost(Path logFile) throws IOException {
+        Path lostFile = logFile.resolveSibling(LOST_FILE);
+        NavigableMap<Long, Long> ranges = new TreeMap<>();
+        if (!Files.exists(lostFile)) return ranges;
+        for (String line : Files.readAllLines(lostFile, StandardCharsets.UTF_8)) {
+            if (line.isBlank()) continue;
+            String[] f = line.trim().split(";", -1);
+            try {
+                long from = Long.parseLong(f[0]), to = Long.parseLong(f[1]);
+                if (f.length != 2 || from <= 0 || to < from) throw new NumberFormatException(line);
+                ranges.put(from, to);
+            } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+                throw new IllegalStateException("startup refused: " + lostFile + " is corrupted (" + line + ")", e);
+            }
+        }
+        return ranges;
+    }
+
+    /** Replaces LOST_FILE with ranges, atomically; an empty map removes the file. */
+    static void writeLost(Path logFile, NavigableMap<Long, Long> ranges) throws IOException {
+        Path lostFile = logFile.resolveSibling(LOST_FILE);
+        if (ranges.isEmpty()) {
+            Files.deleteIfExists(lostFile);
+            return;
+        }
+        StringBuilder text = new StringBuilder();
+        for (Map.Entry<Long, Long> range : ranges.entrySet())
+            text.append(range.getKey()).append(';').append(range.getValue()).append('\n');
+        DurableFiles.writeAtomically(lostFile, text.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** True when every LSN in [from, to] lies inside one of the declared ranges. */
+    private static boolean covers(NavigableMap<Long, Long> ranges, long from, long to) {
+        long next = from;
+        while (next <= to) {
+            Map.Entry<Long, Long> range = ranges.floorEntry(next);
+            if (range == null || range.getValue() < next) return false;
+            next = range.getValue() + 1;
+        }
+        return true;
     }
 
     private static Registo parseLine(ByteArrayOutputStream bytes, int lineNumber) {

@@ -43,6 +43,9 @@ public final class PubSubHub extends WebSocketServer {
     }
     private record Token(long createdAt) { }
 
+    /** The registered replicas and their public keys, in the leader's data folder. */
+    static final String REPLICAS_FILE = "replicas.txt";
+
     private final Path replicasFile;
     private final Consumer<Inbound> leaderReceiver;
     private final Consumer<String> events;
@@ -54,7 +57,7 @@ public final class PubSubHub extends WebSocketServer {
 
     public PubSubHub(int port, Path leaderDir, Consumer<Inbound> leaderReceiver, Consumer<String> events) throws IOException {
         super(new InetSocketAddress(port));
-        this.replicasFile = leaderDir.resolve("replicas.txt");
+        this.replicasFile = leaderDir.resolve(REPLICAS_FILE);
         this.leaderReceiver = leaderReceiver == null ? ignored -> { } : leaderReceiver;
         this.events = events == null ? ignored -> { } : events;
         loadKeys();
@@ -93,6 +96,14 @@ public final class PubSubHub extends WebSocketServer {
         Map<String, String> result = new LinkedHashMap<>();
         keys.keySet().forEach(id -> result.put(id, id));
         return Map.copyOf(result);
+    }
+
+    /** Ids of the replicas whose connection is authenticated right now. */
+    public synchronized Set<String> authenticatedIds() {
+        Set<String> ids = new HashSet<>();
+        for (Session session : sessions.values())
+            if (session.phase == Phase.AUTENTICADA) ids.add(session.id);
+        return Set.copyOf(ids);
     }
 
     @Override public void onOpen(WebSocket conn, ClientHandshake handshake) { sessions.put(conn, new Session()); }

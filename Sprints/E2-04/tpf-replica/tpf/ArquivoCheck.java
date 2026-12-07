@@ -118,39 +118,104 @@ public final class ArquivoCheck {
         System.out.printf("   Desvio-padrão: %.2f pontos percentuais%n", Math.sqrt(variance));
     }
 
-    private static void printRepairs(List<String> events, Path failuresFile) throws IOException {
+    /** One line of eventos-lider.txt: instante;evento;detalhe. */
+    private record Event(long at, String name, String detail) {
+        /** Detail fields, separated by ';' (REPARACAO) or by spaces (ACK, INVENTARIO, REMOVIDO...). */
+        List<String> fields() { return List.of(detail.trim().split("[; ]+")); }
+        boolean is(String event, String replica) { return name.equals(event) && detail.trim().equals(replica); }
+    }
+
+    /** A REPARACAO;<chunkId>;<origem>;<destino> event. */
+    private record Repair(long at, String chunkId, String destination) { }
+
+    private static List<Event> parseEvents(List<String> lines) {
+        List<Event> result = new ArrayList<>();
+        for (String line : lines) {
+            String[] f = line.split(";", 3);
+            if (f.length != 3) continue;
+            try { result.add(new Event(Long.parseLong(f[0]), f[1], f[2])); }
+            catch (NumberFormatException ignored) { }
+        }
+        return result;
+    }
+
+    /**
+     * For each line <replica>;<instante> of falhas.txt: when the replica was declared MORTA, the
+     * first REPARACAO of a chunk it held, the last ACK of those repairs (the ACK of the chunk by the
+     * repair's destination) and how many chunks were repaired. The repairs counted are those made
+     * between MORTA and the replica's return (REGRESSO), for the chunks it held when it failed.
+     */
+    private static void printRepairs(List<String> lines, Path failuresFile) throws IOException {
         System.out.println("4. Reparações");
         if (failuresFile == null || !Files.exists(failuresFile)) {
             System.out.println("   falhas.txt não indicado; tempos de falha não calculados.");
             return;
         }
-        for (String failure : Files.readAllLines(failuresFile, StandardCharsets.UTF_8)) {
+        List<Event> events = parseEvents(lines);
+        for (String failure : readLines(failuresFile)) {
             if (failure.isBlank()) continue;
-            String[] f = failure.split(";", -1);
+            String[] f = failure.trim().split(";", -1);
             if (f.length != 2) continue;
-            long at;
-            try { at = Long.parseLong(f[1]); } catch (NumberFormatException e) { continue; }
-            long deadAt = 0, firstRepair = Long.MAX_VALUE, lastAck = 0, repaired = 0;
-            for (String eventLine : events) {
-                String[] event = eventLine.split(";", 3);
-                if (event.length != 3) continue;
-                long timestamp;
-                try { timestamp = Long.parseLong(event[0]); } catch (NumberFormatException e) { continue; }
-                if (event[1].equals("ESTADO") && event[2].contains(f[0]) && event[2].contains("-> MORTA"))
-                    deadAt = timestamp;
-                if (timestamp < at) continue;
-                if (event[1].equals("REPARACAO") && event[2].contains(f[0])) {
-                    firstRepair = Math.min(firstRepair, timestamp);
-                    repaired++;
+            String replica = f[0].trim();
+            long failedAt;
+            try { failedAt = Long.parseLong(f[1].trim()); } catch (NumberFormatException e) { continue; }
+
+            // Chunks the replica held when it failed: confirmed by its ACK or found in its INVENTARIO,
+            // and not removed from it before the failure.
+            Set<String> held = new HashSet<>();
+            for (Event event : events) {
+                List<String> fields = event.fields();
+                if (event.at() > failedAt || fields.size() < 2 || !fields.get(1).equals(replica)) continue;
+                switch (event.name()) {
+                    case "ACK", "INVENTARIO" -> held.add(fields.get(0));
+                    case "REMOVIDO", "POSSE_FALHOU", "STORE_TARDIO_REMOVIDO" -> held.remove(fields.get(0));
+                    default -> { }
                 }
-                if (event[1].equals("ACK") && event[2].contains(f[0])) lastAck = Math.max(lastAck, timestamp);
             }
-            System.out.println("   " + f[0] + ": falha=" + at + ", MORTA="
-                    + (deadAt == 0 ? "n/a" : deadAt) + ", primeira REPARACAO="
-                    + (firstRepair == Long.MAX_VALUE ? "n/a" : firstRepair)
+
+            long deadAt = events.stream().filter(e -> e.at() >= failedAt && e.is("MORTA", replica))
+                    .mapToLong(Event::at).min().orElse(0);
+            if (deadAt == 0) {
+                System.out.println("   " + replica + ": falha=" + failedAt + ", MORTA não registada depois da falha");
+                continue;
+            }
+            long backAt = events.stream().filter(e -> e.at() > deadAt && e.is("REGRESSO", replica))
+                    .mapToLong(Event::at).min().orElse(Long.MAX_VALUE);
+
+            List<Repair> repairs = new ArrayList<>();
+            for (Event event : events) {
+                if (!event.name().equals("REPARACAO") || event.at() < deadAt || event.at() >= backAt) continue;
+                List<String> fields = event.fields();
+                if (fields.size() < 3) continue;
+                // Without any ACK/INVENTARIO of the replica before the failure, every repair is counted.
+                if (held.isEmpty() || held.contains(fields.get(0)))
+                    repairs.add(new Repair(event.at(), fields.get(0), fields.get(2)));
+            }
+
+            long firstRepair = repairs.stream().mapToLong(Repair::at).min().orElse(0);
+            long lastAck = 0;
+            int unconfirmed = 0;
+            Set<String> repaired = new HashSet<>();
+            for (Repair repair : repairs) {
+                long ackAt = events.stream()
+                        .filter(e -> e.name().equals("ACK") && e.at() >= repair.at()
+                                && e.fields().size() >= 2 && e.fields().get(0).equals(repair.chunkId())
+                                && e.fields().get(1).equals(repair.destination()))
+                        .mapToLong(Event::at).min().orElse(0);
+                if (ackAt == 0) { unconfirmed++; continue; }
+                lastAck = Math.max(lastAck, ackAt);
+                repaired.add(repair.chunkId());
+            }
+
+            System.out.println("   " + replica + ": falha=" + failedAt
+                    + ", MORTA=" + deadAt + " (+" + (deadAt - failedAt) + " ms)"
+                    + ", primeira REPARACAO=" + (firstRepair == 0 ? "n/a"
+                            : firstRepair + " (+" + (firstRepair - failedAt) + " ms após a falha)")
                     + ", último ACK=" + (lastAck == 0 ? "n/a" : lastAck)
-                    + ", duração=" + (deadAt == 0 || lastAck == 0 ? "n/a" : (lastAck - deadAt) + "ms")
-                    + ", chunks=" + repaired);
+                    + ", duração de MORTA ao último ACK=" + (lastAck == 0 ? "n/a" : (lastAck - deadAt) + " ms")
+                    + ", chunks reparados=" + repaired.size()
+                    + (unconfirmed == 0 ? "" : ", REPARACAO sem ACK=" + unconfirmed)
+                    + (held.isEmpty() ? " (sem ACK/INVENTARIO da réplica antes da falha: contadas todas as reparações)" : ""));
         }
     }
 
@@ -182,7 +247,7 @@ public final class ArquivoCheck {
                 if (line.contains("INTEGRIDADE") || line.contains("POSSE_FALHOU")) failures.add(replica.id() + ";" + line);
             }
             try (var files = Files.list(replica.dir())) {
-                for (Path bin : files.filter(p -> p.getFileName().toString().endsWith(".bin")).toList()) {
+                for (Path bin : files.filter(p -> isChunkFile(p.getFileName().toString())).toList()) {
                     String id = bin.getFileName().toString().replaceFirst("\\.bin$", "");
                     String hash = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                             .digest(Files.readAllBytes(bin)));
@@ -247,7 +312,7 @@ public final class ArquivoCheck {
             try (var files = Files.list(dir)) {
                 for (Path file : files.filter(Files::isRegularFile).toList()) {
                     String name = file.getFileName().toString();
-                    if (name.endsWith(".bin")) {
+                    if (isChunkFile(name)) {
                         chunks.add(name.substring(0, name.length() - 4));
                         used += Files.size(file);
                     } else if (name.equals("manifesto.bin")) {
@@ -264,6 +329,11 @@ public final class ArquivoCheck {
             result.add(new Replica(dir, id, used, quota, Set.copyOf(chunks)));
         }
         return result;
+    }
+
+    /** <chunkId>.bin: manifesto.bin is not a chunk (its name is not a SHA-256). */
+    private static boolean isChunkFile(String name) {
+        return name.matches("[0-9a-f]{64}\\.bin");
     }
 
     private static Map<Long, String> readLog(Path file) throws IOException {
