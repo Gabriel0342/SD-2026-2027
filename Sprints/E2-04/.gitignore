@@ -1,0 +1,14 @@
+target/
+.env
+master.key*
+replicas.txt
+catalogo.txt
+dados-*/
+eventos-*.txt
+registos.log
+selados/
+manifesto.version
+desafios.txt
+desafios-usados.txt
+lsn-perdidos.txt
+*.tmp
